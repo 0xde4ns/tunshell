@@ -1,0 +1,159 @@
+name: Release dev binaries
+on:
+  push:
+    branches: [dev]
+    paths: [.github/workflows/release-dev-binaries.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tunshell-v0.1.0-dev.1
+  cancel-in-progress: false
+
+env:
+  SOURCE_SHA: ad5e10284784342bd107460ff12634d83b983f50
+  RELEASE_TAG: v0.1.0-dev.1
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/dev'
+    name: Build ${{ matrix.asset }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, asset: linux-x64}
+          - {runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, asset: linux-arm64}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin, asset: macos-x64}
+          - {runner: macos-15, target: aarch64-apple-darwin, asset: macos-arm64}
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc, asset: windows-x64}
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Build native release client and relay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add --toolchain 1.100.1 "$TARGET"
+          cargo +1.100.1 build --locked --release --target "$TARGET" -p tunshell-client -p tunshell-server --bins
+
+      - name: Smoke test and package
+        shell: python {0}
+        run: |
+          import os, pathlib, shutil, subprocess, tarfile, zipfile
+
+          target, asset = os.environ["TARGET"], os.environ["ASSET"]
+          tag, source = os.environ["RELEASE_TAG"], os.environ["SOURCE_SHA"]
+          name = f"tunshell-{tag}-{asset}"
+          package = pathlib.Path(name)
+          package.mkdir()
+          suffix = ".exe" if asset.startswith("windows") else ""
+          binaries = pathlib.Path("target") / target / "release"
+          for binary, expected in [
+              ("client", b"mode arg (2) must be set"),
+              ("server", b"environment variable not found"),
+          ]:
+              executable = binaries / (binary + suffix)
+              env = os.environ.copy()
+              env.pop("TUNSHELL_RELAY_TLS_PORT", None)
+              # Launch without credentials/config to verify the program loads
+              # on this native runner; execution stops before any networking.
+              probe = subprocess.run(
+                  [str(executable.resolve())], env=env, capture_output=True, timeout=15,
+              )
+              assert probe.returncode != 0 and expected in probe.stderr, probe.stderr
+              output = package / ("tunshell-" + binary + suffix)
+              shutil.copy2(executable, output)
+              if not suffix:
+                  output.chmod(0o755)
+
+          shutil.copy2("LICENSE", package / "LICENSE")
+          readme = [
+              "Tunshell development preview",
+              f"Source commit: {source}",
+              f"Rust target: {target}",
+              "",
+              "This archive contains the Tunshell client and self-hosted relay binaries.",
+              "Use your own relay configuration, trusted TLS certificate and private key.",
+              "No certificates, secrets, relay configuration or example data are included.",
+              "See https://github.com/0xde4ns/tunshell/tree/" + source + " for usage.",
+          ]
+          (package / "README.txt").write_text(chr(10).join(readme) + chr(10), encoding="utf-8")
+
+          dist = pathlib.Path("dist")
+          dist.mkdir()
+          if suffix:
+              with zipfile.ZipFile(dist / (name + ".zip"), "w", zipfile.ZIP_DEFLATED) as z:
+                  for f in sorted(package.iterdir()):
+                      z.write(f, f"{name}/{f.name}")
+              with zipfile.ZipFile(dist / (name + ".zip")) as z:
+                  assert z.testzip() is None and len(z.namelist()) == 4
+          else:
+              with tarfile.open(dist / (name + ".tar.gz"), "w:gz") as tar:
+                  tar.add(package, arcname=name)
+              with tarfile.open(dist / (name + ".tar.gz")) as tar:
+                  assert len(tar.getmembers()) == 5
+                  assert all(tar.getmember(f"{name}/tunshell-{b}").mode & 0o111 for b in ("client", "server"))
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tunshell-${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tunshell-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish preview with checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          files=()
+          for platform in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64; do
+            ext=tar.gz
+            if [[ "$platform" == windows-* ]]; then ext=zip; fi
+            file="tunshell-$RELEASE_TAG-$platform.$ext"
+            test -s "$file"
+            files+=("$file")
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+          notes="Development preview from dev commit $SOURCE_SHA. Includes native release builds of the client and relay for Windows x64, Linux x64/arm64, and macOS Intel/Apple Silicon. Each archive was smoke-tested on its native runner. Verify the downloads with SHA256SUMS. This does not deploy or change any public relay or installer endpoint."
+          if gh release view "$RELEASE_TAG" --json isDraft,targetCommitish > existing.json; then
+            jq -e --arg sha "$SOURCE_SHA" '.isDraft and .targetCommitish == $sha' existing.json
+            gh release upload "$RELEASE_TAG" "${files[@]}" SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" "${files[@]}" SHA256SUMS \
+              --target "$SOURCE_SHA" --title "Tunshell $RELEASE_TAG" \
+              --draft --prerelease --latest=false --notes "$notes"
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false

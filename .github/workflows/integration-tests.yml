@@ -21,6 +21,21 @@ jobs:
       with:
         persist-credentials: false
 
+    - name: Run workspace unit and documentation tests
+      shell: bash
+      env:
+        DOMAIN_NAME: tunshell.localhost
+        TUNSHELL_API_PORT: "3000"
+        TUNSHELL_RELAY_TLS_PORT: "3001"
+      run: |
+        scratch=$(mktemp -d)
+        trap 'rm -rf -- "$scratch"' EXIT
+        export SQLITE_DB_PATH="$scratch/sessions.sqlite"
+        export TLS_RELAY_CERT="$PWD/tunshell-server/certs/development.cert"
+        export TLS_RELAY_PRIVATE_KEY="$PWD/tunshell-server/certs/development.key"
+        export STATIC_DIR="$PWD/tunshell-server/static"
+        cargo test --locked --workspace --exclude tunshell-tests -- --test-threads=1
+
     - run: ./test.sh
       working-directory: tunshell-tests
       shell: bash

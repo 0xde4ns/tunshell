@@ -613,60 +613,60 @@ mod tests {
     #[test]
     fn test_send_and_handle_ack() {
         Runtime::new().unwrap().block_on(async {
-            let config = UdpConnectionConfig::default();
+            let config = UdpConnectionConfig::default().with_recv_window(1000);
             let (mut orchestrator, con, tx, mut socket) =
                 init_udp_orchestrator_and_raw_socket(config).await;
 
             orchestrator.start_orchestration_loop();
 
-            // Send packet
             {
                 let mut con = con.lock().unwrap();
                 con.peer_window = 1000;
-                let sent_packet = con.create_data_packet(&[1, 2, 3, 4, 5]);
-                tx.send(SendEvent::Send(sent_packet.clone())).unwrap();
+                let packet = con.create_data_packet(&[1, 2, 3, 4, 5]);
+                tx.send(SendEvent::Send(packet)).unwrap();
+            }
 
-                sent_packet
-            };
-
-            // Wait for packet to send and process
-            tokio::time::sleep(Duration::from_millis(50)).await;
-
-            {
+            // Wait for actual delivery rather than estimating scheduler delay.
+            let mut buffer = [0; 1024];
+            let len = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buffer))
+                .await
+                .expect("data packet was not sent")
+                .unwrap();
+            assert_eq!(
+                UdpPacket::parse(&buffer[..len]).unwrap(),
+                UdpPacket::data(SequenceNumber(1), SequenceNumber(0), 1000, &[1, 2, 3, 4, 5])
+            );
+            let sent_at = {
                 let con = con.lock().unwrap();
-
                 assert_eq!(con.peer_ack_number, SequenceNumber(0));
                 assert_eq!(con.sent_packets.len(), 1);
                 assert_eq!(con.send_times.len(), 1);
-            }
+                *con.send_times.values().next().unwrap()
+            };
 
-            // Send mock ack
+            let lower_bound = sent_at.elapsed();
             socket
-                .send(
-                    UdpPacket::data(SequenceNumber(1), SequenceNumber(6), 1000, &[])
-                        .to_vec()
-                        .as_slice(),
-                )
+                .send(&UdpPacket::data(SequenceNumber(1), SequenceNumber(6), 1000, &[]).to_vec())
                 .await
                 .unwrap();
 
-            // Wait for packet to send and process
-            tokio::time::sleep(Duration::from_millis(50)).await;
-
-            {
-                let con = con.lock().unwrap();
-
-                assert_eq!(con.peer_ack_number, SequenceNumber(6));
-                assert_eq!(con.sent_packets.len(), 0);
-                assert_eq!(con.send_times.len(), 0);
-
-                // RTT estimation not reliable on CI/CD pipeline
-                if std::env::var("CI").is_err() {
-                    // RTT estimate should be roughly the initial delay time (50ms)
-                    // as the ack will be sent almost instantly
-                    assert_eq!((con.rtt_estimate.as_millis() as i32 - 50) < 10, true);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    {
+                        let con = con.lock().unwrap();
+                        if con.peer_ack_number == SequenceNumber(6) {
+                            assert!(con.sent_packets.is_empty());
+                            assert!(con.send_times.is_empty());
+                            assert!(con.rtt_estimate >= lower_bound);
+                            assert!(con.rtt_estimate <= sent_at.elapsed());
+                            break;
+                        }
+                    }
+                    sleep(Duration::from_millis(1)).await;
                 }
-            }
+            })
+            .await
+            .expect("acknowledgement was not processed");
         });
     }
 

@@ -183,7 +183,6 @@ async fn encrypted_relay_transfers_terminal_output() {
 }
 
 #[tokio::test]
-#[ignore = "existing direct TCP socket-selection race; run explicitly when testing direct mode"]
 async fn encrypted_direct_connection_transfers_terminal_output() {
     check_shell(true, false).await;
 }

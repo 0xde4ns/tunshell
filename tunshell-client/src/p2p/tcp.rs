@@ -1,11 +1,9 @@
-use crate::p2p::P2PConnection;
 use crate::TunnelStream;
-use anyhow::{Error, Result};
+use crate::p2p::P2PConnection;
+use anyhow::Result;
 use async_trait::async_trait;
-use futures::future::pending;
-use futures::TryFutureExt;
 use log::*;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::{
     task::{Context, Poll},
@@ -76,143 +74,78 @@ impl P2PConnection for TcpConnection {
         Ok(port)
     }
 
-    async fn connect(&mut self, peer_port: u16, _master_side: bool) -> Result<()> {
-        assert!(self.listener.is_some());
+    async fn connect(&mut self, peer_port: u16, master_side: bool) -> Result<()> {
+        let peer_ip = self.peer_info.peer_ip_address.parse::<IpAddr>()?;
+        info!("Attempting direct TCP connection with {peer_ip}");
 
-        info!(
-            "Attempting to connect to {} via TCP",
-            self.peer_info.peer_ip_address
-        );
-
-        let peer_addr = (self.peer_info.peer_ip_address.as_str(), peer_port)
-            .to_socket_addrs()
-            .unwrap()
-            .next()
-            .unwrap();
-
-        let connect_future =
-            TcpStream::connect(peer_addr).or_else(|_| pending::<std::io::Result<TcpStream>>());
-
-        let listen_future = self
-            .listener
-            .as_mut()
-            .unwrap()
-            .accept()
-            .or_else(|_| pending::<std::io::Result<(TcpStream, SocketAddr)>>());
-
-        let result = tokio::select! {
-            result = connect_future => result.map(|socket| (socket, peer_addr)),
-            result = listen_future => result,
+        // Both peers must select the same socket. Racing dial against accept
+        // on both sides can select one end of each of two different sockets.
+        let socket = if master_side {
+            TcpStream::connect(SocketAddr::new(peer_ip, peer_port)).await?
+        } else {
+            let listener = self.listener.as_ref().expect("TCP listener must be bound");
+            loop {
+                // The caller applies the direct connection deadline.
+                let (socket, address) = listener.accept().await?;
+                if address.ip() == peer_ip {
+                    break socket;
+                }
+                debug!("Ignoring direct TCP connection from unexpected peer {address}");
+            }
         };
 
-        if let Ok((socket, peer_addr)) = result {
-            let connected_ip = self.peer_info.peer_ip_address.parse::<IpAddr>().unwrap();
-
-            if peer_addr.ip() == connected_ip {
-                socket2::SockRef::from(&socket).set_tcp_keepalive(
-                    &socket2::TcpKeepalive::new().with_time(Duration::from_secs(30)),
-                )?;
-                self.socket.replace(socket);
-                return Ok(());
-            } else {
-                error!("received connection from unknown ip address: {}", peer_addr);
-            }
-        }
-
-        Err(Error::msg("Direct TCP connection failed"))
+        socket2::SockRef::from(&socket)
+            .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
+        self.socket.replace(socket);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::{runtime::Runtime, time::sleep};
+    use tokio::time::timeout;
 
-    #[test]
-    fn test_connect_via_connect() {
-        Runtime::new().unwrap().block_on(async {
-            let mut listener = TcpListener::bind("0.0.0.0:22335".to_owned())
-                .await
-                .expect("failed listen for connection");
-
-            let mut connection1 = TcpConnection::new(PeerJoinedPayload {
-                peer_ip_address: "127.0.0.1".to_owned(),
-                peer_key: "test".to_owned(),
-                session_nonce: "nonce".to_owned(),
-            });
-
-            connection1.bind().await.expect("failed to bind");
-            connection1
-                .connect(22335, false)
-                .await
-                .expect("failed to connect");
-
-            let (mut socket, _) = listener
-                .accept()
-                .await
-                .expect("failed to accept connection");
-
-            connection1
-                .write("hello".as_bytes())
-                .await
-                .expect("failed to write to socket");
-
-            let mut buff = [0; 1024];
-            let read = socket
-                .read(&mut buff)
-                .await
-                .expect("failed to read from socket");
-
-            assert_eq!(String::from_utf8(buff[..read].to_vec()).unwrap(), "hello");
-
-            socket
-                .write("hi".as_bytes())
-                .await
-                .expect("failed to write to socket");
-
-            let read = connection1
-                .read(&mut buff)
-                .await
-                .expect("failed to read from socket");
-
-            assert_eq!(String::from_utf8(buff[..read].to_vec()).unwrap(), "hi");
-        });
-    }
-
-    #[test]
-    fn test_connect_via_listener() {
-        Runtime::new().unwrap().block_on(async {
-            let peer_info = PeerJoinedPayload {
+    #[tokio::test]
+    async fn paired_roles_always_select_the_same_socket() {
+        for _ in 0..64 {
+            let peer = PeerJoinedPayload {
                 peer_ip_address: "127.0.0.1".to_owned(),
                 peer_key: "test".to_owned(),
                 session_nonce: "nonce".to_owned(),
             };
-            let mut connection1 = TcpConnection::new(peer_info.clone());
+            let mut master = TcpConnection::new(peer.clone());
+            let mut follower = TcpConnection::new(peer);
+            let master_port = master.bind().await.unwrap();
+            let follower_port = follower.bind().await.unwrap();
 
-            let port = connection1.bind().await.expect("failed to bind");
-
-            let socket = sleep(Duration::from_millis(100))
-                .then(|_| TcpStream::connect(format!("127.0.0.1:{}", port)))
-                .or_else(|err| futures::future::err(Error::new(err)));
-
-            let (_, mut socket) = futures::try_join!(connection1.connect(22444, false), socket)
-                .expect("failed to connect");
-
-            socket.write("hello".as_bytes()).await.unwrap();
-
-            let mut buff = [0; 1024];
-            let read = connection1.read(&mut buff).await.unwrap();
-
-            assert_eq!(String::from_utf8(buff[..read].to_vec()).unwrap(), "hello");
-
-            connection1.write("hi".as_bytes()).await.unwrap();
-
-            let read = socket.read(&mut buff).await.unwrap();
-
-            assert_eq!(String::from_utf8(buff[..read].to_vec()).unwrap(), "hi");
-        });
+            timeout(Duration::from_secs(2), async {
+                tokio::try_join!(
+                    master.connect(follower_port, true),
+                    follower.connect(master_port, false),
+                )
+                .unwrap();
+                let master_socket = master.socket.as_ref().unwrap();
+                let follower_socket = follower.socket.as_ref().unwrap();
+                assert_eq!(
+                    master_socket.local_addr().unwrap(),
+                    follower_socket.peer_addr().unwrap()
+                );
+                assert_eq!(
+                    follower_socket.local_addr().unwrap(),
+                    master_socket.peer_addr().unwrap()
+                );
+                master.write_all(b"hello").await.unwrap();
+                let mut message = [0; 5];
+                follower.read_exact(&mut message).await.unwrap();
+                assert_eq!(&message, b"hello");
+                follower.write_all(b"world").await.unwrap();
+                master.read_exact(&mut message).await.unwrap();
+                assert_eq!(&message, b"world");
+            })
+            .await
+            .expect("direct TCP pair timed out");
+        }
     }
 }

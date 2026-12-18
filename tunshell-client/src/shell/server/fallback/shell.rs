@@ -154,9 +154,10 @@ impl SharedState {
     ) -> impl Future<Output = Result<usize>> + 'a {
         futures::future::poll_fn(move |cx| {
             let mut state = self.inner.lock().unwrap();
-            let result = Pin::new(&mut state.output).poll_read(cx, buff);
-
-            result.map_err(Error::from)
+            let mut read = tokio::io::ReadBuf::new(buff);
+            Pin::new(&mut state.output)
+                .poll_read(cx, &mut read)
+                .map(|result| result.map(|()| read.filled().len()).map_err(Error::from))
         })
     }
 }

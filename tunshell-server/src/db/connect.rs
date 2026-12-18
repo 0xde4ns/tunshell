@@ -1,4 +1,4 @@
-use super::{schema, Config};
+use super::{Config, schema};
 use anyhow::{Context, Error, Result};
 use log::*;
 use rusqlite::Connection;
@@ -28,7 +28,7 @@ fn connect_sync() -> Result<Connection> {
     Ok(con)
 }
 
-#[cfg(all(test, integration))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::runtime::Runtime;
@@ -36,10 +36,15 @@ mod tests {
     #[test]
     fn test_connect() {
         Runtime::new().unwrap().block_on(async {
-            let client = connect().await.unwrap();
-            let names = client.list_database_names(None, None).await.unwrap();
-
-            assert_eq!(names, vec!["relay"]);
+            let conn = connect().await.unwrap();
+            let table: String = conn
+                .query_row(
+                    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(table, "sessions");
         });
     }
 }

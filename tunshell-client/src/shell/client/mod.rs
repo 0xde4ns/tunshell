@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     shell::{network::NetworkPeerConfig, proto::ShellStartedPayload},
-    util::delay::delay_for,
+    util::delay::sleep,
     ShellKey, TunnelStream,
 };
 use anyhow::{Context, Error, Result};
@@ -16,7 +16,7 @@ cfg_if::cfg_if! {
     if #[cfg(target_arch = "wasm32")] {
         mod xtermjs;
         pub use xtermjs::*;
-    } else if #[cfg(integration_test)] {
+    } else if #[cfg(feature = "integration-test")] {
         mod test;
         pub use test::*;
     } else {
@@ -70,9 +70,19 @@ impl ShellClient {
                 term: self.host_shell.term().unwrap_or("".to_owned()),
                 color: self.host_shell.color().unwrap_or(false),
                 size: WindowSize::from(self.host_shell.size().await?),
-                #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android"), not(target_os = "freebsd")))]
+                #[cfg(all(
+                    unix,
+                    not(target_os = "ios"),
+                    not(target_os = "android"),
+                    not(target_os = "freebsd")
+                ))]
                 remote_pty_support: true,
-                #[cfg(not(all(unix, not(target_os = "ios"), not(target_os = "android"), not(target_os = "freebsd"))))]
+                #[cfg(not(all(
+                    unix,
+                    not(target_os = "ios"),
+                    not(target_os = "android"),
+                    not(target_os = "freebsd")
+                )))]
                 remote_pty_support: false,
                 // we invert the peer config because the remote will have the inverse view of the network
                 network_peer_config: self.network_peer_config.invert(),
@@ -88,7 +98,7 @@ impl ShellClient {
                 Some(Err(err)) => return Err(Error::from(err).context("shell server returned an error")),
                 None => return Err(Error::msg("did not receive shell started response"))
             },
-            _ = delay_for(Duration::from_millis(30000)) =>  return Err(Error::msg("timed out while waiting for shell"))
+            _ = sleep(Duration::from_millis(30000)) =>  return Err(Error::msg("timed out while waiting for shell"))
         };
 
         let exit_code = if let ShellStartedPayload::RemotePty = response {
@@ -122,7 +132,7 @@ impl ShellClient {
                 Some(Err(err)) => return Err(Error::from(err).context("shell server returned invalid response")),
                 None => return Err(Error::msg("did not receive authentication response"))
             },
-            _ = delay_for(Duration::from_millis(3000)) =>  return Err(Error::msg("timed out while waiting for authentication"))
+            _ = sleep(Duration::from_millis(3000)) =>  return Err(Error::msg("timed out while waiting for authentication"))
         };
 
         match response {

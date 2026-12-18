@@ -1,7 +1,7 @@
 use log::*;
 use serde::{Deserialize, Serialize};
 use std::env;
-use warp::{reject, Rejection, Reply};
+use warp::{Rejection, Reply, reject};
 
 #[derive(Serialize, Deserialize, Debug)]
 struct ResponsePayload<'a> {
@@ -32,7 +32,7 @@ pub(crate) async fn get_info() -> Result<Box<dyn Reply>, Rejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::TryStreamExt;
+    use http_body_util::BodyExt;
     use serde_json;
     use tokio::runtime::Runtime;
 
@@ -44,14 +44,12 @@ mod tests {
             let body = result
                 .into_response()
                 .into_body()
-                .try_fold(Vec::new(), |mut data, chunk| async move {
-                    data.extend_from_slice(&chunk);
-                    Ok(data)
-                })
+                .collect()
                 .await
-                .unwrap();
+                .unwrap()
+                .to_bytes();
 
-            let response = serde_json::from_slice::<ResponsePayload<'_>>(body.as_slice()).unwrap();
+            let response = serde_json::from_slice::<ResponsePayload<'_>>(body.as_ref()).unwrap();
 
             assert_eq!(response.domain_name, env::var("DOMAIN_NAME").unwrap());
             debug!("response: {:?}", response);

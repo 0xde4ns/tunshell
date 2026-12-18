@@ -2,7 +2,7 @@ use super::{super::config::Config, IoStream};
 use anyhow::{Error, Result};
 use log::*;
 use mpsc::{Receiver, Sender};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -10,7 +10,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 pub(super) struct TlsListener {
     _listener: JoinHandle<()>,
@@ -26,7 +26,7 @@ impl IoStream for TlsStream<TcpStream> {
 
 impl TlsListener {
     pub(super) async fn bind(config: &Config) -> Result<Self> {
-        let tcp = TcpListener::bind((Ipv4Addr::new(0, 0, 0, 0), config.tls_port)).await?;
+        let tcp = TcpListener::bind((config.bind_ip, config.tls_port)).await?;
         let tls = TlsAcceptor::from(Arc::clone(&config.tls_config));
 
         let (terminate_tx, terminate_rx) = mpsc::channel(1);
@@ -45,7 +45,7 @@ impl TlsListener {
         mut tls: TlsAcceptor,
         mut terminate_rx: Receiver<()>,
     ) -> (JoinHandle<()>, Receiver<Result<TlsStream<TcpStream>>>) {
-        let (mut con_tx, con_rx) = mpsc::channel(128);
+        let (con_tx, con_rx) = mpsc::channel(128);
 
         let task = tokio::spawn(async move {
             loop {
@@ -110,16 +110,19 @@ async fn accept_tls_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::server::tests::insecure_tls_config;
+    use crate::relay::server::tests::development_tls_config;
     use futures::FutureExt;
     use lazy_static::lazy_static;
-    use std::{net::SocketAddr, sync::Mutex};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::Mutex,
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         runtime::Runtime,
-        time::delay_for,
+        time::sleep,
     };
-    use tokio_rustls::{client, TlsConnector};
+    use tokio_rustls::{TlsConnector, client};
 
     lazy_static! {
         static ref TCP_PORT_NUMBER: Mutex<u16> = Mutex::from(45555);
@@ -134,6 +137,7 @@ mod tests {
     }
 
     async fn init_server(config: &mut Config) -> TlsListener {
+        config.bind_ip = Ipv4Addr::LOCALHOST.into();
         config.tls_port = init_port_number();
         let server = TlsListener::bind(&config).await;
 
@@ -145,11 +149,14 @@ mod tests {
             .await
             .unwrap();
 
-        let client_config = insecure_tls_config();
+        let client_config = development_tls_config();
 
         let client = TlsConnector::from(Arc::new(client_config))
             .connect(
-                webpki::DNSNameRef::try_from_ascii("localhost".as_bytes()).unwrap(),
+                <rustls::pki_types::ServerName as std::convert::TryFrom<&str>>::try_from(
+                    "tunshell.localhost",
+                )
+                .unwrap(),
                 client,
             )
             .await
@@ -192,7 +199,7 @@ mod tests {
             let mut listener = init_server(&mut config).await;
             let (client_con1, client_con2) = futures::join!(
                 init_connection(config.tls_port),
-                delay_for(Duration::from_millis(100)).then(|_| init_connection(config.tls_port))
+                sleep(Duration::from_millis(100)).then(|_| init_connection(config.tls_port))
             );
 
             let server_con1 = listener.accept().await.unwrap();
@@ -207,5 +214,24 @@ mod tests {
                 server_con2.get_ref().0.peer_addr().unwrap()
             );
         });
+    }
+    #[tokio::test]
+    async fn rejects_a_trusted_certificate_with_wrong_hostname() {
+        let mut conf = Config::from_env().unwrap();
+        let mut listener = init_server(&mut conf).await;
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, conf.tls_port))
+            .await
+            .unwrap();
+        let reply = TlsConnector::from(Arc::new(development_tls_config()))
+            .connect(
+                <rustls::pki_types::ServerName as std::convert::TryFrom<&str>>::try_from(
+                    "not-tunshell.localhost",
+                )
+                .unwrap(),
+                stream,
+            )
+            .await;
+        assert_eq!(reply.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(listener.accept().await.is_err());
     }
 }

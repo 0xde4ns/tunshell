@@ -13,8 +13,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio::{net::TcpStream, task::JoinHandle};
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tunshell_shared::{ClientMessage, KeyPayload, MessageStream, ServerMessage};
 use warp::Filter;
 
@@ -40,7 +40,7 @@ pub(super) struct TerminableServer {
 }
 
 impl TerminableServer {
-    pub(super) async fn stop(mut self) -> Result<Server<warp::http::StatusCode>> {
+    pub(super) async fn stop(self) -> Result<Server<warp::http::StatusCode>> {
         self.terminate.send(()).await?;
         self.running.await.map_err(Error::from)
     }
@@ -48,6 +48,7 @@ impl TerminableServer {
 
 pub(super) async fn init_server(mut server_config: Config) -> TerminableServer {
     let (tls_port, api_port) = init_port_numbers();
+    server_config.bind_ip = Ipv4Addr::LOCALHOST.into();
     server_config.tls_port = tls_port;
     server_config.api_port = api_port;
 
@@ -79,7 +80,7 @@ pub(super) async fn init_server(mut server_config: Config) -> TerminableServer {
             break;
         }
 
-        tokio::time::delay_for(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     TerminableServer {
@@ -100,9 +101,12 @@ pub(super) async fn create_client_connection_to_server(
     .await
     .unwrap();
 
-    let client = TlsConnector::from(Arc::new(insecure_tls_config()))
+    let client = TlsConnector::from(Arc::new(development_tls_config()))
         .connect(
-            webpki::DNSNameRef::try_from_ascii("localhost".as_bytes()).unwrap(),
+            <rustls::pki_types::ServerName as std::convert::TryFrom<&str>>::try_from(
+                "tunshell.localhost",
+            )
+            .unwrap(),
             client,
         )
         .await
@@ -111,36 +115,17 @@ pub(super) async fn create_client_connection_to_server(
     ClientConnection::new(client.compat())
 }
 
-pub(crate) struct NullCertVerifier {}
-
-impl rustls::ServerCertVerifier for NullCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _roots: &rustls::RootCertStore,
-        _presented_certs: &[rustls::Certificate],
-        _dns_name: webpki::DNSNameRef,
-        _ocsp_response: &[u8],
-    ) -> Result<rustls::ServerCertVerified, rustls::TLSError> {
-        Ok(rustls::ServerCertVerified::assertion())
-    }
-}
-
-pub(crate) fn insecure_tls_config() -> ClientConfig {
-    let mut client_config = ClientConfig::default();
-
+pub(crate) fn development_tls_config() -> ClientConfig {
     let conf = Config::from_env().unwrap();
-    client_config
-        .set_single_client_cert(
-            Config::parse_tls_cert(conf.tls_cert_path).unwrap(),
-            Config::parse_tls_private_key(conf.tls_key_path).unwrap(),
-        )
-        .unwrap();
-
-    client_config
-        .dangerous()
-        .set_certificate_verifier(Arc::new(NullCertVerifier {}));
-
-    client_config
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in Config::parse_tls_cert(conf.tls_cert_path).unwrap() {
+        roots.add(cert).unwrap();
+    }
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 pub(super) async fn create_mock_session() -> Session {

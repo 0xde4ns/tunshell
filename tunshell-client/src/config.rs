@@ -23,6 +23,7 @@ pub struct Config {
     echo_stdout: bool,
     enable_direct_connection: bool,
     dangerous_disable_relay_server_verification: bool,
+    relay_root_certificate_der: Option<Vec<u8>>,
     network_peer_config: NetworkPeerConfig,
 }
 
@@ -64,6 +65,7 @@ impl Config {
             echo_stdout: parsed_args.echo_stdout,
             enable_direct_connection: true,
             dangerous_disable_relay_server_verification: false,
+            relay_root_certificate_der: None,
             network_peer_config: parsed_args.network_peer_config,
         }
     }
@@ -91,8 +93,18 @@ impl Config {
             enable_direct_connection,
             echo_stdout,
             dangerous_disable_relay_server_verification: false,
+            relay_root_certificate_der: None,
             network_peer_config,
         }
+    }
+
+    /// Adds one explicitly trusted DER root without disabling hostname or chain verification.
+    pub fn set_relay_root_certificate_der(&mut self, der: Vec<u8>) {
+        self.relay_root_certificate_der = Some(der);
+    }
+
+    pub(crate) fn relay_root_certificate_der(&self) -> Option<&[u8]> {
+        self.relay_root_certificate_der.as_deref()
     }
 
     pub fn session_key(&self) -> &str {
@@ -144,7 +156,9 @@ impl Config {
     }
 
     pub fn set_dangerous_disable_relay_server_verification(&mut self, flag: bool) {
-        log::warn!("disabling TLS cert verification for relay server");
+        if flag {
+            log::warn!("TLS verification cannot be disabled; this relay connection will be rejected");
+        }
         self.dangerous_disable_relay_server_verification = flag;
     }
 

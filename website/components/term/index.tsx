@@ -4,7 +4,7 @@ import * as Styled from "./styled";
 
 export interface TerminalEmulatorProps {
   fullScreen?: boolean;
-  onEmulatorInitialised?: (emulator: TerminalEmulatorInterface, term: import("xterm").Terminal) => void;
+  onEmulatorInitialised?: (emulator: TerminalEmulatorInterface, term: import("@xterm/xterm").Terminal) => void;
   onClose?: () => void;
   children?: React.ReactNode;
 }
@@ -17,56 +17,52 @@ export const TerminalEmulator = ({
 }: TerminalEmulatorProps) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
 
-  const [term, setTerm] = useState<import("xterm").Terminal>();
-  const [fitAddon, setFitAddon] = useState<import("xterm-addon-fit").FitAddon>();
+  const [term, setTerm] = useState<import("@xterm/xterm").Terminal>();
+  const [fitAddon, setFitAddon] = useState<import("@xterm/addon-fit").FitAddon>();
 
   useEffect(() => {
-    if (!viewportRef.current || term) {
-      return;
-    }
+    const viewport = viewportRef.current;
+    if (!viewport) return;
 
-    initialiseTerminal();
-  }, [viewportRef.current]);
+    let disposed = false;
+    let terminal: import("@xterm/xterm").Terminal | undefined;
+    void (async () => {
+      const [{ Terminal }, { FitAddon }] = await Promise.all([
+        import("@xterm/xterm"), import("@xterm/addon-fit"),
+      ]);
+      if (disposed) return;
+
+      terminal = new Terminal({ logLevel: "debug" });
+      const addon = new FitAddon();
+      terminal.loadAddon(addon);
+      terminal.open(viewport);
+      terminal.writeln("Welcome to the tunshell web terminal\r\n", () => {
+        if (disposed) return;
+        setTerm(terminal);
+        setFitAddon(addon);
+        terminal?.focus();
+      });
+    })().catch((error) => {
+      if (!disposed) console.error("Could not initialise the web terminal", error);
+    });
+
+    return () => {
+      disposed = true;
+      terminal?.dispose();
+    };
+  }, []);
 
   useEffect(() => {
-    if (!term) {
-      return;
-    }
-
-    initialiseEmulatorWasmInterface();
+    if (term) initialiseEmulatorWasmInterface();
   }, [term]);
 
   useEffect(() => {
-    if (!fitAddon || !viewportRef.current) {
-      return;
-    }
-
-    // Handle terminal resizing
-    fitAddon.fit();
-    window.addEventListener("resize", fitAddon.fit);
-
-    return () => window.removeEventListener("resize", fitAddon.fit);
-  }, [fitAddon, viewportRef.current]);
-
-  const initialiseTerminal = async () => {
-    console.log(`Creating terminal...`);
-
-    const [xterm, fit] = await Promise.all([import("xterm").then((i) => i), import("xterm-addon-fit").then((i) => i)]);
-
-    const initialisedTerm = new xterm.Terminal({ logLevel: "debug" });
-    const fitAddon = new fit.FitAddon();
-    initialisedTerm.loadAddon(fitAddon);
-    initialisedTerm.open(viewportRef.current);
-
-    await new Promise<void>((resolve) =>
-      initialisedTerm.writeln("Welcome to the tunshell web terminal\r\n", () => resolve()),
-    );
-
-    setTerm(initialisedTerm);
-    setFitAddon(fitAddon);
-
-    initialisedTerm.focus();
-  };
+    if (!fitAddon) return;
+    const resize = () => fitAddon.fit();
+    resize();
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [fitAddon]);
 
   const initialiseEmulatorWasmInterface = () => {
     const emulator: TerminalEmulatorInterface = {

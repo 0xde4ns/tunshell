@@ -8,21 +8,21 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc,
     task::JoinHandle,
 };
 use warp::{
+    Filter, Reply,
     filters::BoxedFilter,
     ws::{Message, WebSocket},
-    Filter, Reply,
 };
 
 pub(super) struct WebSocketStream {
@@ -53,7 +53,7 @@ impl WebSocketStream {
     // are closed after 350s. Sending a ping prevents that from occurring.
     async fn send_pings(ws: Arc<Mutex<WebSocket>>, closed: Arc<AtomicBool>) {
         loop {
-            tokio::time::delay_for(Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
 
             if closed.load(Ordering::Relaxed) {
                 debug!("websocket closed, finished sending pings");
@@ -74,8 +74,11 @@ impl AsyncRead for WebSocketStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         while self.recv_buff.len() == 0 {
             let message = {
                 let mut ws = self.ws.lock().unwrap();
@@ -85,10 +88,10 @@ impl AsyncRead for WebSocketStream {
                 let message = match poll {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(None) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)))
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
                     }
                     Poll::Ready(Some(Err(err))) => {
-                        return Poll::Ready(Err(warp_err_to_io_err(err)))
+                        return Poll::Ready(Err(warp_err_to_io_err(err)));
                     }
                     Poll::Ready(Some(Ok(res))) => res,
                 };
@@ -106,11 +109,11 @@ impl AsyncRead for WebSocketStream {
             }
         }
 
-        let len = cmp::min(buf.len(), self.recv_buff.len());
-        buf[..len].copy_from_slice(&self.recv_buff[..len]);
+        let len = cmp::min(buf.remaining(), self.recv_buff.len());
+        buf.put_slice(&self.recv_buff[..len]);
         self.recv_buff.drain(..len);
 
-        Poll::Ready(Ok(len))
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -188,7 +191,7 @@ impl WebSocketListener {
     ) -> Result<Self> {
         let (terminate_tx, terminate_rx) = mpsc::channel(1);
         let (_listener, con_rx) =
-            Self::listen_for_connections(config.clone(), routes, terminate_rx);
+            Self::listen_for_connections(config.clone(), routes, terminate_rx).await?;
 
         Ok(Self {
             _listener,
@@ -197,47 +200,69 @@ impl WebSocketListener {
         })
     }
 
-    fn listen_for_connections(
+    async fn listen_for_connections(
         config: Config,
         routes: BoxedFilter<(impl Reply + 'static,)>,
         mut terminate_rx: Receiver<()>,
-    ) -> (JoinHandle<()>, Receiver<WebSocketStream>) {
+    ) -> Result<(JoinHandle<()>, Receiver<WebSocketStream>)> {
+        use hyper_util::{
+            rt::{TokioExecutor, TokioIo},
+            server::conn::auto::Builder,
+            service::TowerToHyperService,
+        };
+        use tokio::{net::TcpListener, task::JoinSet, time};
+        use tokio_rustls::TlsAcceptor;
+
+        let tcp = TcpListener::bind((config.bind_ip, config.api_port)).await?;
+        let mut api_tls = (*config.tls_config).clone();
+        api_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let tls = TlsAcceptor::from(Arc::new(api_tls));
         let (con_tx, con_rx) = mpsc::channel(128);
 
-        let routes = routes.or(warp::path("ws")
-            .and(warp::ws()) //
-            .and(warp::addr::remote())
-            .map(move |ws: warp::ws::Ws, addr: Option<SocketAddr>| {
-                let mut con_tx = con_tx.clone();
-
-                ws.on_upgrade(move |websocket| async move {
-                    if addr.is_none() {
-                        warn!("could not get remote ip address from websocket client");
-                        return;
-                    }
-
-                    let con = WebSocketStream::new(addr.unwrap(), websocket);
-
-                    if let Err(err) = con_tx.send(con).await {
-                        error!("failed to send websocket: {}", err);
-                    }
-                })
-            }));
-
-        let server = warp::serve(routes)
-            .tls()
-            .cert_path(config.tls_cert_path)
-            .key_path(config.tls_key_path)
-            .run(([0, 0, 0, 0], config.api_port));
-
         let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = server => warn!("websocket server ended"),
-                _ = terminate_rx.recv() => debug!("websocket server stopped")
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = terminate_rx.recv() => break,
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    accepted = tcp.accept() => match accepted {
+                        Ok((socket, addr)) => {
+                            let tls = tls.clone();
+                            let con_tx = con_tx.clone();
+                            let ws_routes = warp::path("ws")
+                                .and(warp::ws())
+                                .map(move |ws: warp::ws::Ws| {
+                                    let con_tx = con_tx.clone();
+                                    ws.on_upgrade(move |websocket| async move {
+                                        let con = WebSocketStream::new(addr, websocket);
+                                        if let Err(err) = con_tx.send(con).await {
+                                            error!("failed to send websocket: {}", err);
+                                        }
+                                    })
+                                });
+                            let service = TowerToHyperService::new(warp::service(routes.clone().or(ws_routes)));
+                            connections.spawn(async move {
+                                match time::timeout(Duration::from_secs(5), tls.accept(socket)).await {
+                                    Ok(Ok(stream)) => {
+                                        if let Err(err) = Builder::new(TokioExecutor::new())
+                                            .serve_connection_with_upgrades(TokioIo::new(stream), service).await {
+                                            debug!("API connection ended: {}", err);
+                                        }
+                                    }
+                                    Ok(Err(err)) => debug!("API TLS handshake failed: {}", err),
+                                    Err(_) => debug!("API TLS handshake timed out"),
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!("API listener accept failed: {}", err);
+                            time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
             }
         });
-
-        (task, con_rx)
+        Ok((task, con_rx))
     }
 
     pub(crate) async fn accept(&mut self) -> Result<WebSocketStream> {
@@ -259,10 +284,7 @@ impl Drop for WebSocketListener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::server::tests::insecure_tls_config;
-    use async_tungstenite::{
-        async_tls::client_async_tls_with_connector, WebSocketStream as ClientWebSocketStream,
-    };
+    use crate::relay::server::tests::development_tls_config;
     use futures::{FutureExt, SinkExt, StreamExt};
     use lazy_static::lazy_static;
     use std::{
@@ -274,10 +296,13 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
         runtime::Runtime,
-        time::delay_for,
+        time::sleep,
     };
-    use tokio_util::compat::*;
-    use tungstenite::protocol::Message as ClientMessage;
+    use tokio_rustls::{TlsConnector, client::TlsStream};
+    use tokio_tungstenite::{
+        WebSocketStream as ClientWebSocketStream, client_async,
+        tungstenite::Message as ClientMessage,
+    };
 
     lazy_static! {
         static ref TCP_PORT_NUMBER: Mutex<u16> = Mutex::from(55555);
@@ -292,6 +317,7 @@ mod tests {
     }
 
     async fn init_server(config: &mut Config) -> WebSocketListener {
+        config.bind_ip = Ipv4Addr::LOCALHOST.into();
         config.api_port = init_port_number();
         let server = WebSocketListener::bind(
             &config,
@@ -301,34 +327,30 @@ mod tests {
         )
         .await;
 
-        delay_for(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100)).await;
 
         server.unwrap()
     }
 
     async fn init_connection(
         port: u16,
-    ) -> (
-        SocketAddr,
-        ClientWebSocketStream<
-            async_tungstenite::stream::Stream<
-                tokio_util::compat::Compat<TcpStream>,
-                async_tls::client::TlsStream<tokio_util::compat::Compat<TcpStream>>,
-            >,
-        >,
-    ) {
-        let client_config = insecure_tls_config();
-
+    ) -> (SocketAddr, ClientWebSocketStream<TlsStream<TcpStream>>) {
+        let client_config = development_tls_config();
         let addr = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port));
         let tcp = TcpStream::connect(addr).await.unwrap();
         let local_addr = tcp.local_addr().unwrap();
-
-        let url = format!("wss://localhost:{}/ws", port.to_string().as_str());
-
-        let (ws, _) =
-            client_async_tls_with_connector(url.as_str(), tcp.compat(), Some(client_config.into()))
-                .await
-                .unwrap();
+        let tls = TlsConnector::from(Arc::new(client_config))
+            .connect(
+                <rustls::pki_types::ServerName as std::convert::TryFrom<&str>>::try_from(
+                    "tunshell.localhost",
+                )
+                .unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let url = format!("wss://tunshell.localhost:{}/ws", port);
+        let (ws, _) = client_async(url, tls).await.unwrap();
 
         (local_addr, ws)
     }
@@ -355,6 +377,7 @@ mod tests {
             assert_eq!(&buff[..read], &[1, 2, 3]);
 
             server_con.write_all(&[4, 5, 6]).await.unwrap();
+            server_con.flush().await.unwrap();
 
             let message = client_con.next().await.unwrap().unwrap();
 
@@ -369,7 +392,7 @@ mod tests {
             let mut listener = init_server(&mut config).await;
             let ((addr1, _client_con1), (addr2, _client_con2)) = futures::join!(
                 init_connection(config.api_port),
-                delay_for(Duration::from_millis(100)).then(|_| init_connection(config.api_port))
+                sleep(Duration::from_millis(100)).then(|_| init_connection(config.api_port))
             );
 
             let server_con1 = listener.accept().await.unwrap();

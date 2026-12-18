@@ -3,7 +3,7 @@ use futures::StreamExt;
 use log::*;
 use std::time::Duration;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 use tokio_util::compat::*;
@@ -42,6 +42,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ClientMessageSt
         match self.stream_mut().next().await {
             Some(result @ Ok(ClientMessage::Close)) => {
                 self.closed = true;
+                // A TLS EOF without close_notify is reported as truncation by current Rustls.
+                if let Err(err) = self.stream_mut().inner_mut().get_mut().shutdown().await {
+                    debug!("error while shutting down completed stream: {}", err);
+                }
                 result
             }
             Some(result) => result,
@@ -95,7 +99,9 @@ fn try_send_close<IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static>(
             .await
             .unwrap_or_else(|err| warn!("error while sending close: {}", err));
         // Allow for final messages to be received by waiting before closing connection
-        tokio::time::delay_for(Duration::from_secs(1)).await;
-        // TCP connection closed here
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Err(err) = stream.inner_mut().get_mut().shutdown().await {
+            debug!("error while shutting down notified stream: {}", err);
+        }
     });
 }

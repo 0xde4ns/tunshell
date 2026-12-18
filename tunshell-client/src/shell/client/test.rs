@@ -135,6 +135,10 @@ impl HostShell {
         })
     }
 
+    pub fn color(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     pub fn term(&self) -> Result<String> {
         Ok("MOCK".to_owned())
     }

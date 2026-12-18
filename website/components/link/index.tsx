@@ -11,9 +11,7 @@ type Props = PropsWithChildren<
 export const Link = ({ children, a = {}, ...props }: Props) => {
   return (
     <Styled.Link>
-      <NextLink legacyBehavior passHref {...props}>
-        <a {...a}>{children}</a>
-      </NextLink>
+      <NextLink {...a} {...props}>{children}</NextLink>
     </Styled.Link>
   );
 };

@@ -1,4 +1,4 @@
-FROM rust:alpine AS build
+FROM rust:1.100.1-alpine3.25 AS build
 
 ARG RUN_TESTS
 
@@ -11,10 +11,10 @@ COPY . /app/
 
 WORKDIR /app/tunshell-client
 
-RUN ([ -n "${RUN_TESTS}" ] && cargo test) || true
-RUN cargo build --release
+RUN if [ "${RUN_TESTS}" = "true" ]; then cargo test --locked; fi
+RUN cargo build --release --locked
 
-FROM alpine:latest
+FROM alpine:3.25
 RUN mkdir /app/
 
 COPY --from=build /app/target/release/client /app/client

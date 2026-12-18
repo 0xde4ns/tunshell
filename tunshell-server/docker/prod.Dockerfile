@@ -1,4 +1,4 @@
-FROM rust:alpine AS build
+FROM rust:1.100.1-alpine3.25 AS build
 
 ENV RUSTFLAGS="--cfg alpine"
 
@@ -9,9 +9,9 @@ COPY . /app/
 
 WORKDIR /app/tunshell-server
 
-RUN cargo build --release
+RUN cargo build --release --locked
 
-FROM alpine:latest
+FROM alpine:3.25
 
 RUN mkdir /app/
 

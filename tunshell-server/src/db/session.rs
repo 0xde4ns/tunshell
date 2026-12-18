@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
-use rand::distributions::Alphanumeric;
-use rand::{thread_rng, Rng};
-use rusqlite::{named_params, params, Connection};
+use rand::distr::Alphanumeric;
+use rand::{RngExt, rng};
+use rusqlite::{Connection, named_params, params};
 use std::sync::{Arc, Mutex};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -16,7 +16,7 @@ pub(crate) struct Session {
     id: String,
     pub(crate) peer1: Participant,
     pub(crate) peer2: Participant,
-    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) created_at: OffsetDateTime,
 }
 
 #[derive(Clone)]
@@ -40,7 +40,7 @@ impl Session {
             id: Uuid::new_v4().to_string(),
             peer1,
             peer2,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -110,7 +110,7 @@ impl SessionStore {
         ",
         )?;
 
-        let mut result = statement.query_named(named_params! {":key": key})?;
+        let mut result = statement.query(named_params! {":key": key})?;
 
         let row = match result.next()? {
             Some(row) => row,
@@ -121,8 +121,8 @@ impl SessionStore {
             id: row.get(0)?,
             peer1: Participant { key: row.get(1)? },
             peer2: Participant { key: row.get(2)? },
-            created_at: DateTime::parse_from_rfc3339(row.get::<usize, String>(3)?.as_str())?
-                .with_timezone(&Utc),
+            created_at: OffsetDateTime::parse(row.get::<usize, String>(3)?.as_str(), &Rfc3339)?
+                .to_offset(UtcOffset::UTC),
         };
 
         Ok(Some(session))
@@ -153,7 +153,7 @@ impl SessionStore {
                 session.id,
                 session.peer1.key,
                 session.peer2.key,
-                session.created_at.to_rfc3339()
+                format_timestamp(session.created_at)?
             ],
         )?;
 
@@ -161,9 +161,29 @@ impl SessionStore {
     }
 }
 
+/// Preserve the existing SQLite UTC text format (+00:00 and 0/3/6/9 fractional digits).
+fn format_timestamp(date: OffsetDateTime) -> Result<String> {
+    let mut text = date.to_offset(UtcOffset::UTC).format(&Rfc3339)?;
+    if text.pop() != Some('Z') {
+        anyhow::bail!("unexpected UTC timestamp representation");
+    }
+    if let Some(dot) = text.find('.') {
+        let digits = text.len() - dot - 1;
+        for _ in digits..digits.div_ceil(3) * 3 {
+            text.push('0');
+        }
+    }
+    text.push_str("+00:00");
+    Ok(text)
+}
+
 // Generates ~131 bits of entropy (22 chars) using alphanumeric charset
 pub(crate) fn generate_secure_key() -> String {
-    thread_rng().sample_iter(&Alphanumeric).take(22).collect()
+    rng()
+        .sample_iter(&Alphanumeric)
+        .take(22)
+        .map(char::from)
+        .collect()
 }
 
 #[cfg(test)]
@@ -171,6 +191,25 @@ mod tests {
     use super::*;
     use crate::db;
     use tokio::runtime::Runtime;
+
+    #[test]
+    fn timestamp_preserves_previous_storage_format() {
+        for (written, expected) in [
+            ("2000-01-01T03:01:01+02:00", "2000-01-01T01:01:01+00:00"),
+            ("2000-01-01T01:01:01.1Z", "2000-01-01T01:01:01.100+00:00"),
+            (
+                "2000-01-01T01:01:01.1234Z",
+                "2000-01-01T01:01:01.123400+00:00",
+            ),
+            (
+                "2000-01-01T01:01:01.1234567Z",
+                "2000-01-01T01:01:01.123456700+00:00",
+            ),
+        ] {
+            let parsed = OffsetDateTime::parse(written, &Rfc3339).unwrap();
+            assert_eq!(format_timestamp(parsed).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn test_find_by_key() {
@@ -193,7 +232,7 @@ mod tests {
                 id: "test_id".to_owned(),
                 peer1: Participant { key: "valid_peer1_key".to_owned() },
                 peer2: Participant { key: "valid_peer2_key".to_owned() },
-                created_at: DateTime::parse_from_rfc3339("2000-01-01T01:01:01.000Z").unwrap().with_timezone(&Utc)
+                created_at: OffsetDateTime::parse("2000-01-01T01:01:01.000Z", &Rfc3339).unwrap()
             };
 
             assert_eq!(store.find_by_key("valid_peer1_key").await.unwrap(), Some(session.clone()));
@@ -215,9 +254,7 @@ mod tests {
                 peer2: Participant {
                     key: "valid_peer2_key".to_owned(),
                 },
-                created_at: DateTime::parse_from_rfc3339("2000-01-01T01:01:01.000Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
+                created_at: OffsetDateTime::parse("2000-01-01T01:01:01.000Z", &Rfc3339).unwrap(),
             };
 
             store.save(&session).await.unwrap();

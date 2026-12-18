@@ -22,14 +22,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, WriteHalf};
+use std::{convert::TryFrom, iter::FromIterator};
+use tokio::fs;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::{fs, prelude::*};
 use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::{self, pki_types::ServerName};
 use tokio_rustls::TlsConnector;
-use webpki::DNSNameRef;
 
 pub struct RemotePtyShell {
     connections: HashMap<u32, WriteHalf<UnixStream>>,
@@ -138,7 +139,7 @@ impl RemotePtyShell {
                         return Ok(());
                     }
                 },
-                res = &mut state.proc => match res {
+                res = state.proc.wait() => match res {
                     Ok(exit_code) => {
                         self.handle_exit(stream, exit_code).await?;
                         return Ok(());
@@ -503,20 +504,20 @@ async fn download_rpty_bash() -> Result<RptyBash> {
         .next()
         .ok_or_else(|| Error::msg(format!("could not resolve {hostname}")))?;
 
-    let mut tls_config = tokio_rustls::rustls::ClientConfig::default();
-    tls_config
-        .root_store
-        .add_server_trust_anchors(&webpki_roots::TLS_SERVER_ROOTS);
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(tls_config));
 
     debug!("connecting to rpty-artifacts.tunshel.com:443");
     let tcp = TcpStream::connect(sock_addr).await?;
     let mut tls = connector
-        .connect(
-            DNSNameRef::try_from_ascii(hostname.as_bytes()).unwrap(),
-            tcp,
-        )
+        .connect(ServerName::try_from(hostname)?, tcp)
         .await?;
 
     debug!("downloading rpty bash");
@@ -741,7 +742,7 @@ fn cleanup_pty_sock(sock_path: &str) {
 
 impl Drop for StreamingState {
     fn drop(&mut self) {
-        let _ = self.proc.kill();
+        let _ = self.proc.start_kill();
         cleanup_pty_sock(&self.sock_path);
     }
 }
@@ -754,7 +755,7 @@ mod tests {
     async fn spawn_rpty_bash_memfd_executes_file() {
         let config = test_config();
 
-        let child = match spawn_rpty_bash_memfd("/bin/true", &config).await {
+        let mut child = match spawn_rpty_bash_memfd("/bin/true", &config).await {
             Ok(child) => child,
             Err(err) if error_has_errno(&err, libc::ENOSYS) => {
                 eprintln!("skipping memfd exec test: memfd_create/execveat is unavailable");
@@ -762,7 +763,7 @@ mod tests {
             }
             Err(err) => panic!("spawn through memfd: {}", err),
         };
-        let status = child.await.expect("wait for child");
+        let status = child.wait().await.expect("wait for child");
 
         assert!(status.success());
     }
@@ -780,7 +781,7 @@ mod tests {
             Err(err) => panic!("write memfd: {}", err),
         };
 
-        let child = match spawn_rpty_bash_memfd_file(memfd, &config) {
+        let mut child = match spawn_rpty_bash_memfd_file(memfd, &config) {
             Ok(child) => child,
             Err(err) if error_has_errno(&err, libc::ENOSYS) => {
                 eprintln!("skipping memfd exec test: execveat is unavailable");
@@ -788,7 +789,7 @@ mod tests {
             }
             Err(err) => panic!("spawn downloaded memfd: {}", err),
         };
-        let status = child.await.expect("wait for child");
+        let status = child.wait().await.expect("wait for child");
 
         assert!(status.success());
     }

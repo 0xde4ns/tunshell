@@ -421,16 +421,7 @@ mod tests {
 
     #[test]
     fn test_fuzz_corpus() {
-        let corpus_dir = std::path::Path::new(&std::env::current_exe().unwrap())
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("tunshell-shared/fuzz/corpus");
+        let corpus_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
 
         let files = std::fs::read_dir(corpus_dir)
             .unwrap()

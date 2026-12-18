@@ -113,7 +113,6 @@ cfg_if::cfg_if! {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
             net::{
-                udp::{RecvHalf as UdpRecvHalf, SendHalf as UdpSendHalf},
                 TcpListener, TcpStream, UdpSocket,
             },
         };
@@ -138,12 +137,12 @@ cfg_if::cfg_if! {
         type TcpReadEvent = (ConId, ReadHalf<TcpStream>, std::io::Result<Vec<u8>>);
         type TcpReadFuture = BoxFuture<'static, TcpReadEvent>;
 
-        type UdpReadEvent = (ConId, UdpRecvHalf, std::io::Result<(Vec<u8>, SocketAddr)>);
+        type UdpReadEvent = (ConId, std::sync::Arc<UdpSocket>, std::io::Result<(Vec<u8>, SocketAddr)>);
         type UdpReadFuture = BoxFuture<'static, UdpReadEvent>;
 
         struct UdpBindingState {
-            receiver: Option<UdpRecvHalf>,
-            sender: UdpSendHalf,
+            receiver: Option<std::sync::Arc<UdpSocket>>,
+            sender: std::sync::Arc<UdpSocket>,
             target_addr: SocketAddr,
             bound_locally: bool,
             last_peer_addr: Option<SocketAddr>,
@@ -307,7 +306,8 @@ cfg_if::cfg_if! {
                 };
 
                 let socket = UdpSocket::bind(bind_addr).await?;
-                let (receiver, sender) = socket.split();
+                let receiver = std::sync::Arc::new(socket);
+                let sender = std::sync::Arc::clone(&receiver);
 
                 self.udp_bindings.insert(
                     con_id,
@@ -629,7 +629,7 @@ cfg_if::cfg_if! {
             .boxed()
         }
 
-        fn recv_udp_once(con_id: ConId, mut receiver: UdpRecvHalf) -> UdpReadFuture {
+        fn recv_udp_once(con_id: ConId, receiver: std::sync::Arc<UdpSocket>) -> UdpReadFuture {
             async move {
                 let mut buff = vec![0u8; 65535];
                 let result = receiver
@@ -650,7 +650,7 @@ cfg_if::cfg_if! {
             use tokio::{
                 io::{AsyncReadExt, AsyncWriteExt},
                 runtime::Runtime,
-                time::{delay_for, Duration},
+                time::{sleep, Duration},
             };
 
     fn reserve_tcp_port() -> u16 {
@@ -730,7 +730,7 @@ cfg_if::cfg_if! {
                 socket.write_all(b"world").await.unwrap();
             });
 
-            delay_for(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(50)).await;
 
             let mut client = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
             client.write_all(b"hello").await.unwrap();
@@ -792,7 +792,7 @@ cfg_if::cfg_if! {
                 socket.send_to(b"pong", &addr).await.unwrap();
             });
 
-            delay_for(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(50)).await;
 
             let mut socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
             socket.send_to(b"ping", &SocketAddr::from(([127, 0, 0, 1], local_port))).await.unwrap();

@@ -1,9 +1,9 @@
-import { HTMLAttributes } from "react";
+import type { HTMLAttributes } from "react";
 
-declare global {
+declare module "react" {
   namespace JSX {
     interface IntrinsicElements {
-      "ion-icon": HTMLAttributes<HTMLDivElement> & { name: string };
+      "ion-icon": HTMLAttributes<HTMLElement> & { name: string };
     }
   }
 }

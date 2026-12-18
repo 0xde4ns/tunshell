@@ -1,8 +1,8 @@
 use super::tls_stream::TlsServerStream;
 use crate::Config;
 use anyhow::Result;
-use async_tungstenite::{client_async, tungstenite::Message, WebSocketStream};
-use futures::{stream::StreamExt, SinkExt};
+use async_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
+use futures::{SinkExt, stream::StreamExt};
 use log::*;
 use std::{
     cmp, io,
@@ -16,7 +16,6 @@ pub struct WebsocketServerStream {
     inner: WebSocketStream<Compat<TlsServerStream>>,
 
     read_buff: Vec<u8>,
-    write_buff: Option<Message>,
 }
 
 impl WebsocketServerStream {
@@ -33,7 +32,6 @@ impl WebsocketServerStream {
         Ok(Self {
             inner: websocket_stream,
             read_buff: vec![],
-            write_buff: None,
         })
     }
 }
@@ -42,8 +40,11 @@ impl AsyncRead for WebsocketServerStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         while self.read_buff.is_empty() {
             let msg = match self.inner.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(msg))) => msg,
@@ -51,20 +52,20 @@ impl AsyncRead for WebsocketServerStream {
                     error!("error while reading from websocket: {}", err);
                     return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
                 }
-                Poll::Ready(None) => return Poll::Ready(Ok(0)),
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Pending => return Poll::Pending,
             };
 
             if msg.is_binary() {
-                self.read_buff.extend_from_slice(msg.into_data().as_slice());
+                self.read_buff.extend_from_slice(msg.into_data().as_ref());
             }
         }
 
-        let len = cmp::min(buf.len(), self.read_buff.len());
-        buf[..len].copy_from_slice(&self.read_buff[..len]);
+        let len = cmp::min(buf.remaining(), self.read_buff.len());
+        buf.put_slice(&self.read_buff[..len]);
         self.read_buff.drain(..len);
 
-        Poll::Ready(Ok(len))
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -74,58 +75,29 @@ impl AsyncWrite for WebsocketServerStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<Result<usize, io::Error>> {
-        assert!(buf.len() > 0);
-
-        let mut written = 0;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.inner.poll_ready_unpin(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+            Poll::Ready(Ok(())) => {}
+        }
         let max_size = self
             .inner
             .get_config()
             .max_frame_size
             .unwrap_or(1024 * 1024);
-
-        loop {
-            if self.write_buff.is_none() {
-                written = cmp::min(max_size, buf.len());
-                self.write_buff
-                    .replace(Message::binary(buf[..written].to_vec()));
-            }
-
-            if let Poll::Pending = self.inner.poll_ready_unpin(cx) {
-                return Poll::Pending;
-            }
-
-            let msg = self.write_buff.take().unwrap();
-            if let Err(err) = self.inner.start_send_unpin(msg) {
-                error!("error while writing to websocket: {}", err);
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-            }
-
-            if written > 0 {
-                return Poll::Ready(Ok(written));
-            }
-        }
+        let written = cmp::min(max_size, buf.len());
+        self.inner
+            .start_send_unpin(Message::binary(buf[..written].to_vec()))
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        if self.write_buff.is_none() {
-            return Poll::Ready(Ok(()));
-        }
-
-        if let Poll::Pending = self.inner.poll_ready_unpin(cx) {
-            return Poll::Pending;
-        }
-
-        let msg = self.write_buff.take().unwrap();
-        if let Err(err) = self.inner.start_send_unpin(msg) {
-            error!("error while writing to websocket: {}", err);
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        }
-
-        if let Poll::Pending = self.inner.poll_flush_unpin(cx) {
-            return Poll::Pending;
-        }
-
-        return Poll::Ready(Ok(()));
+        // start_send queues a frame; only the underlying sink can confirm it was flushed.
+        self.inner.poll_flush_unpin(cx).map_err(io::Error::other)
     }
 
     fn poll_shutdown(

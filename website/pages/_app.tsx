@@ -1,5 +1,7 @@
+import { useEffect } from "react";
+import { heart, logoGithub, closeCircleOutline, clipboardOutline } from "ionicons/icons";
 import { createGlobalStyle } from "styled-components";
-import "xterm/css/xterm.css";
+import "@xterm/xterm/css/xterm.css";
 import "highlight.js/styles/obsidian.css";
 import { COLOURS } from "../theme/colours";
 
@@ -23,6 +25,14 @@ const Typography = createGlobalStyle`
 `;
 
 export default function MyApp({ Component, pageProps }) {
+  useEffect(() => {
+    void Promise.all([import("ionicons/components/ion-icon.js"), import("ionicons")]).then(
+      ([icon, { addIcons }]) => {
+        addIcons({ heart, logoGithub, closeCircleOutline, clipboardOutline });
+        icon.defineCustomElement();
+      },
+    );
+  }, []);
   return (
     <>
       <Reset />

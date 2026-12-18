@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # We move the static HTML files to the exact path we want to serve them 
 # when loading the website via CloudFront.
@@ -11,3 +12,8 @@
 mv out/go.html out/go
 mv out/term.html out/term
 mv out/404.html out/404
+
+# The browser fetches this asset from the same origin. Include it in the static
+# export so serving out/ is sufficient without a separate asset upload.
+mkdir -p out/wasm
+cp services/wasm/tunshell_client_bg.wasm out/wasm/

@@ -36,7 +36,9 @@ cfg_if::cfg_if! {
 // Older getrandom releases call open64 on Linux. Musl dropped that exported
 // symbol, so provide a minimal compatibility entrypoint for musl targets.
 #[cfg(all(target_os = "linux", target_env = "musl"))]
-#[no_mangle]
+// SAFETY: this export provides the existing musl open64 compatibility symbol.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn open64(path: *const libc::c_char, oflag: libc::c_int) -> libc::c_int {
-    libc::open(path, oflag)
+    // SAFETY: callers must pass a valid C string and flags that do not require a mode argument.
+    unsafe { libc::open(path, oflag) }
 }

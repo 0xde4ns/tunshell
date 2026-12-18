@@ -5,7 +5,7 @@ use futures::StreamExt;
 use std::time::Duration;
 use tokio::{
     runtime::Runtime,
-    time::{delay_for, timeout},
+    time::{sleep, timeout},
 };
 use tokio_util::compat::*;
 use tunshell_shared::{
@@ -22,7 +22,7 @@ fn test_init_server() {
     Runtime::new().unwrap().block_on(async {
         let server = init_server(Config::from_env().unwrap()).await;
 
-        delay_for(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -42,13 +42,13 @@ fn test_connect_to_server_without_sending_key_timeout() {
         let mut con = create_client_connection_to_server(&server).await;
 
         // Wait for timeout
-        delay_for(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(200)).await;
 
         let message = con.next().await.unwrap().unwrap();
 
         assert_eq!(message, ServerMessage::Close);
 
-        delay_for(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(10)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -102,7 +102,7 @@ fn test_close_connection_while_waiting_for_peer() {
             // Connection should drop here
         }
 
-        delay_for(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -125,7 +125,7 @@ fn test_connect_with_valid_client_key() {
 
         assert_next_message_is_key_accepted(&mut con).await;
 
-        delay_for(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -155,7 +155,7 @@ fn test_connect_with_invalid_key() {
 
         assert_eq!(response, ServerMessage::KeyRejected);
 
-        delay_for(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(10)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -186,7 +186,7 @@ fn test_connect_and_joined_twice_with_same_key() {
         );
         assert_eq!(con2.next().await.unwrap().unwrap(), ServerMessage::Close);
 
-        delay_for(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -204,7 +204,7 @@ fn test_connect_with_to_expired_session() {
 
         let mut mock_session = create_mock_session().await;
 
-        mock_session.created_at = chrono::Utc::now() - chrono::Duration::days(1);
+        mock_session.created_at = time::OffsetDateTime::now_utc() - time::Duration::days(1);
         SessionStore::new(db::connect().await.unwrap())
             .save(&mock_session)
             .await
@@ -216,7 +216,7 @@ fn test_connect_with_to_expired_session() {
 
         assert_eq!(response, ServerMessage::KeyRejected);
 
-        delay_for(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(10)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -242,7 +242,7 @@ fn test_clean_expired_waiting_connections() {
         assert_next_message_is_key_accepted(&mut con).await;
 
         // Wait for connection to be cleaned up by gc timeout
-        delay_for(Duration::from_millis(1000)).await;
+        sleep(Duration::from_millis(1000)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -275,7 +275,7 @@ fn test_paired_connection() {
         send_key_to_server(&mut con_client, &mock_session.peer2.key).await;
         assert_next_message_is_key_accepted(&mut con_client).await;
 
-        delay_for(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(10)).await;
 
         let server = server.stop().await.unwrap();
 
@@ -381,19 +381,28 @@ fn test_direct_connection() {
         .expect("after direct connection succeeds no message should be sent by the server");
 
         con_host.write(&ClientMessage::Close).await.unwrap();
-        con_client.write(&ClientMessage::Close).await.unwrap();
 
-        // Wait for socket to be closed
-        delay_for(Duration::from_millis(1100)).await;
-
-        con_host
-            .next()
-            .await
-            .map(|i| i.expect_err("socket should be closed after close message"));
-        con_client
-            .next()
-            .await
-            .map(|i| i.expect_err("socket should be closed after close message"));
+        // One side initiates closure; the other receives its notification followed by clean EOF.
+        assert!(
+            timeout(Duration::from_secs(3), con_host.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(3), con_client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            ServerMessage::Close,
+        );
+        assert!(
+            timeout(Duration::from_secs(3), con_client.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let server = server.stop().await.unwrap();
 
@@ -490,19 +499,28 @@ fn test_relayed_connection() {
         );
 
         con_host.write(&ClientMessage::Close).await.unwrap();
-        con_client.write(&ClientMessage::Close).await.unwrap();
 
-        // Wait for socket to be closed
-        delay_for(Duration::from_millis(1100)).await;
-
-        con_host
-            .next()
-            .await
-            .map(|i| i.expect_err("socket should be closed after close message"));
-        con_client
-            .next()
-            .await
-            .map(|i| i.expect_err("socket should be closed after close message"));
+        // One side initiates closure; the other receives its notification followed by clean EOF.
+        assert!(
+            timeout(Duration::from_secs(3), con_host.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(3), con_client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            ServerMessage::Close,
+        );
+        assert!(
+            timeout(Duration::from_secs(3), con_client.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let server = server.stop().await.unwrap();
 
@@ -566,7 +584,7 @@ fn test_clean_up_paired_connection() {
             .unwrap();
 
         // Wait for connection to expire
-        delay_for(Duration::from_millis(500)).await;
+        sleep(Duration::from_millis(500)).await;
 
         assert_eq!(
             con_host.next().await.unwrap().unwrap(),

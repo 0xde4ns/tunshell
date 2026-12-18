@@ -5,4 +5,5 @@ passthrough = [
     "RUST_TEST_THREADS",
     "RUSTFLAGS",
     "CC",
+    "CARGO_PROFILE_RELEASE_STRIP",
 ]

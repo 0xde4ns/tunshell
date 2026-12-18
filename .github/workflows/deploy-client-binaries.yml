@@ -5,9 +5,11 @@ on:
     branches:
       - master
 
+permissions:
+  contents: read
+
 jobs:
   build_test_deploy:
-    continue-on-error: true
     strategy:
       matrix:
         include:
@@ -63,7 +65,9 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
 
     - run: ./install-deps.sh
       working-directory: tunshell-client/build
@@ -82,7 +86,7 @@ jobs:
         RUSTFLAGS: ${{ matrix.rustflags }}
         CC: ${{ matrix.cc }}
 
-    - uses: aws-actions/configure-aws-credentials@v1
+    - uses: aws-actions/configure-aws-credentials@v6.3.3
       with:
         aws-access-key-id: ${{ secrets.ARTIFACT_AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.ARTIFACT_AWS_SECRET_ACCESS_KEY }}

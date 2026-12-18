@@ -360,6 +360,7 @@ mod tests {
     use tokio::runtime::Runtime;
 
     #[test]
+    #[ignore = "requires an explicitly authorized external relay"]
     fn test_send_invalid_key() {
         let config = Config::new(
             ClientMode::Target,

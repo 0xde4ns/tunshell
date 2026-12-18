@@ -1,14 +1,10 @@
-#!/bin/bash
-
-set -e
-
-# Initialise testing environment
-cd ../tunshell-server/
-SKIP_TESTS=true . ./test.sh
-cd ../tunshell-tests/
-
-export RUSTFLAGS="--cfg integration_test"
-export CARGO_TARGET_DIR="$PWD/target"
-export RUST_TEST_THREADS="1"
-
-cargo test $@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+# The HTTPS API and relay open separate connections to the same disposable DB.
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+export SQLITE_DB_PATH="$scratch/sessions.sqlite"
+export DOMAIN_NAME=localhost
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+cargo test --locked -p tunshell-tests -- "$@"

@@ -1,5 +1,5 @@
 use crate::Config;
-use anyhow::{bail, Context as AnyhowContext, Result};
+use anyhow::{Context as AnyhowContext, Result, bail};
 use std::{net::ToSocketAddrs, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -22,15 +22,12 @@ impl TcpServerStream {
             connect_via_http_proxy(config, port, http_proxy).await?
         } else {
             log::info!("Connecting to relay server over TCP");
-            let relay_addr = (config.relay_host(), port)
-                .to_socket_addrs()?
-                .next()
-                .unwrap();
-
-            TcpStream::connect(relay_addr).await?
+            TcpStream::connect((config.relay_host(), port)).await?
         };
 
-        if let Err(err) = network_stream.set_keepalive(Some(Duration::from_secs(30))) {
+        if let Err(err) = socket2::SockRef::from(&network_stream)
+            .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(30)))
+        {
             log::warn!("failed to set tcp keepalive: {}", err);
         }
 

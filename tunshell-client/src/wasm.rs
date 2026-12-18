@@ -11,9 +11,6 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 
-#[global_allocator]
-static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
-
 #[wasm_bindgen]
 pub struct BrowserConfig {
     client_key: String,
@@ -55,7 +52,7 @@ interface TerminalEmulator {
 "#;
 
 #[wasm_bindgen]
-extern "C" {
+unsafe extern "C" {
     #[wasm_bindgen(typescript_type = "TerminalEmulator")]
     pub type TerminalEmulator;
 

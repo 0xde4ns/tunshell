@@ -2,7 +2,7 @@ use super::{Connection, PairedConnection};
 use anyhow::{Context as AnyhowContext, Error, Result};
 use futures::FutureExt;
 use log::*;
-use rand::{distributions::Alphanumeric, thread_rng, Rng};
+use rand::{RngExt, distr::Alphanumeric, rng};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tunshell_shared::{ClientMessage, PeerJoinedPayload, PortBindings, ServerMessage};
@@ -59,13 +59,13 @@ pub(super) fn pair_connections(
                     return Err(Error::msg(format!(
                         "received unexpected message from client during direct connection {:?}",
                         message
-                    )))
+                    )));
                 }
                 Err(err) => {
                     return Err(Error::msg(format!(
                         "error received from client stream {}",
                         err
-                    )))
+                    )));
                 }
             }
         } else {
@@ -97,7 +97,11 @@ pub(super) fn pair_connections(
 
 // 22 alphanurmeric chars ~= 131 bits of entropy
 fn generate_secure_nonce() -> String {
-    thread_rng().sample_iter(&Alphanumeric).take(22).collect()
+    rng()
+        .sample_iter(&Alphanumeric)
+        .take(22)
+        .map(char::from)
+        .collect()
 }
 
 async fn attempt_direct_connection(con1: &mut Connection, con2: &mut Connection) -> Result<bool> {
@@ -115,19 +119,19 @@ async fn attempt_direct_connection(con1: &mut Connection, con2: &mut Connection)
             (ports1, ports2)
         }
         (ClientMessage::DirectConnectFailed, ClientMessage::DirectConnectBound(_)) => {
-            return Ok(false)
+            return Ok(false);
         }
         (ClientMessage::DirectConnectBound(_), ClientMessage::DirectConnectFailed) => {
-            return Ok(false)
+            return Ok(false);
         }
         (ClientMessage::DirectConnectFailed, ClientMessage::DirectConnectFailed) => {
-            return Ok(false)
+            return Ok(false);
         }
         msgs @ _ => {
             return Err(Error::msg(format!(
                 "unexpected message while attempting to bind for direct connection: {:?}",
                 msgs
-            )))
+            )));
         }
     };
 
@@ -174,7 +178,7 @@ async fn attempt_direct_connection(con1: &mut Connection, con2: &mut Connection)
             return Err(Error::msg(format!(
                 "unexpected message while attempting direct connection: {:?}",
                 msgs
-            )))
+            )));
         }
     };
 
@@ -198,7 +202,7 @@ async fn relay_loop(con1: &mut Connection, con2: &mut Connection) -> Result<()> 
                 return Err(Error::msg(format!(
                     "received unexpected message from client during relay: {:?}",
                     msg
-                )))
+                )));
             }
             Err(err) => return Err(err),
         };

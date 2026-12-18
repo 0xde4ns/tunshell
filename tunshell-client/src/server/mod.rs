@@ -37,6 +37,7 @@ mod tests {
     use tokio::runtime::Runtime;
 
     #[test]
+    #[ignore = "requires an explicitly authorized external relay"]
     fn test_connect_to_relay_server() {
         let config = Config::new(
             ClientMode::Target,

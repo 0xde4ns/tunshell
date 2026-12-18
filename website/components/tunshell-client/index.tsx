@@ -17,7 +17,7 @@ export const TunshellClient = dynamic<TunshellClientProps>({
 
     return ({ session, onClose, children }) => {
       const [emulatorInterface, setEmulatorInterface] = useState<TerminalEmulatorInterface>();
-      const [term, setTerm] = useState<import("xterm").Terminal>();
+      const [term, setTerm] = useState<import("@xterm/xterm").Terminal>();
 
       useEffect(() => {
         if (!emulatorInterface || !term) {
@@ -34,7 +34,7 @@ export const TunshellClient = dynamic<TunshellClientProps>({
         };
       }, [session, emulatorInterface, term]);
 
-      const onEmulatorInitialised = (emulatorInterface: TerminalEmulatorInterface, term: import("xterm").Terminal) => {
+      const onEmulatorInitialised = (emulatorInterface: TerminalEmulatorInterface, term: import("@xterm/xterm").Terminal) => {
         setEmulatorInterface(emulatorInterface);
         setTerm(term);
       };

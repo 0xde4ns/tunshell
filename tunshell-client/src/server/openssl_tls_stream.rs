@@ -18,7 +18,15 @@ pub struct TlsServerStream {
 
 impl TlsServerStream {
     pub async fn connect(config: &Config, port: u16) -> Result<Self> {
-        let connector = TlsConnector::from(native_tls::TlsConnector::builder().build()?);
+        anyhow::ensure!(
+            !config.dangerous_disable_relay_server_verification(),
+            "disabling relay certificate verification is no longer supported"
+        );
+        let mut builder = native_tls::TlsConnector::builder();
+        if let Some(der) = config.relay_root_certificate_der() {
+            builder.add_root_certificate(native_tls::Certificate::from_der(der)?);
+        }
+        let connector = TlsConnector::from(builder.build()?);
 
         let tcp_stream = TcpServerStream::connect(config, port).await?.inner();
 
@@ -34,8 +42,8 @@ impl AsyncRead for TlsServerStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }

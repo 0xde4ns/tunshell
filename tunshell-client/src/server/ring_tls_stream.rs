@@ -1,7 +1,9 @@
 use crate::Config;
-use anyhow::{bail, Context as AnyhowContext, Result};
+use anyhow::{Context as AnyhowContext, Result, bail};
 use std::{
+    convert::TryFrom,
     io,
+    iter::FromIterator,
     net::ToSocketAddrs,
     pin::Pin,
     sync::Arc,
@@ -12,8 +14,11 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
-use tokio_rustls::{client::TlsStream, rustls::ClientConfig, TlsConnector};
-use webpki::DNSNameRef;
+use tokio_rustls::rustls::{
+    self,
+    pki_types::{CertificateDer, ServerName},
+};
+use tokio_rustls::{TlsConnector, client::TlsStream, rustls::ClientConfig};
 
 pub struct TlsServerStream {
     inner: TlsStream<TcpStream>,
@@ -21,58 +26,35 @@ pub struct TlsServerStream {
 
 impl TlsServerStream {
     pub async fn connect(config: &Config, port: u16) -> Result<Self> {
-        let mut tls_config = ClientConfig::default();
-        tls_config
-            .root_store
-            .add_server_trust_anchors(&webpki_roots::TLS_SERVER_ROOTS);
-
-        if config.dangerous_disable_relay_server_verification() {
-            use tokio_rustls::rustls;
-
-            struct NullCertVerifier {}
-
-            impl rustls::ServerCertVerifier for NullCertVerifier {
-                fn verify_server_cert(
-                    &self,
-                    _roots: &rustls::RootCertStore,
-                    _presented_certs: &[rustls::Certificate],
-                    _dns_name: webpki::DNSNameRef,
-                    _ocsp_response: &[u8],
-                ) -> Result<rustls::ServerCertVerified, rustls::TLSError> {
-                    Ok(rustls::ServerCertVerified::assertion())
-                }
-            }
-
-            log::warn!("disabling TLS verification");
-            tls_config
-                .dangerous()
-                .set_certificate_verifier(Arc::new(NullCertVerifier {}));
+        anyhow::ensure!(
+            !config.dangerous_disable_relay_server_verification(),
+            "disabling relay certificate verification is no longer supported"
+        );
+        let mut roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(der) = config.relay_root_certificate_der() {
+            roots.add(CertificateDer::from(der))?;
         }
-
-        // For targeting CPUs without native SSE2 support (iSH emulated CPU)
-        // =================================================================
-        // The underlying crypto lib (ring) emits custom assembly for the
-        // Poly1305 authentication algorithm (https://github.com/briansmith/ring/blob/main/crypto/poly1305/asm/poly1305-x86.pl).
-        // Fortunately the AES-GCM ciphers has fallbacks in rust and can be compiled
-        // for every target (https://github.com/briansmith/ring/issues/104).
-        // So when targeting CPUs without SSE2 support we only support AES-GCM TLS ciphers.
+        #[allow(unused_mut)]
+        let mut provider = rustls::crypto::ring::default_provider();
         #[cfg(tls_only_aes_gcm)]
-        {
-            use tokio_rustls::rustls::BulkAlgorithm;
-
-            tls_config.ciphersuites = tls_config
-                .ciphersuites
-                .iter()
-                .filter(|s| {
-                    s.bulk == BulkAlgorithm::AES_128_GCM || s.bulk == BulkAlgorithm::AES_256_GCM
-                })
-                .map(|s| *s)
-                .collect();
-        }
-
+        provider.cipher_suites.retain(|suite| {
+            matches!(
+                suite.suite(),
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+                    | rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                    | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                    | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            )
+        });
+        let tls_config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(tls_config));
-
-        let relay_dns_name = DNSNameRef::try_from_ascii_str(config.relay_host())?;
+        let relay_name = ServerName::try_from(config.relay_host().to_owned())?;
 
         let network_stream = if let Ok(http_proxy) = std::env::var("HTTP_PROXY") {
             log::info!("Connecting to relay server via http proxy {}", http_proxy);
@@ -80,19 +62,16 @@ impl TlsServerStream {
             connect_via_http_proxy(config, port, http_proxy).await?
         } else {
             log::info!("Connecting to relay server over TCP");
-            let relay_addr = (config.relay_host(), port)
-                .to_socket_addrs()?
-                .next()
-                .unwrap();
-
-            TcpStream::connect(relay_addr).await?
+            TcpStream::connect((config.relay_host(), port)).await?
         };
 
-        if let Err(err) = network_stream.set_keepalive(Some(Duration::from_secs(30))) {
+        if let Err(err) = socket2::SockRef::from(&network_stream)
+            .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(30)))
+        {
             log::warn!("failed to set tcp keepalive: {}", err);
         }
 
-        let transport_stream = connector.connect(relay_dns_name, network_stream).await?;
+        let transport_stream = connector.connect(relay_name, network_stream).await?;
 
         Ok(Self {
             inner: transport_stream,
@@ -134,8 +113,8 @@ impl AsyncRead for TlsServerStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
@@ -162,3 +141,33 @@ impl AsyncWrite for TlsServerStream {
 }
 
 impl super::AsyncIO for TlsServerStream {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClientMode, network::NetworkPeerConfig};
+
+    #[tokio::test]
+    async fn rejects_legacy_insecure_flag_before_connecting() {
+        let mut config = Config::new(
+            ClientMode::Local,
+            "test_session",
+            "localhost",
+            0,
+            0,
+            "test_encryption",
+            false,
+            false,
+            NetworkPeerConfig::default(),
+        );
+        config.set_dangerous_disable_relay_server_verification(true);
+        let failure = match TlsServerStream::connect(&config, 0).await {
+            Ok(_) => panic!("an insecure relay stream was unexpectedly permitted"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            failure.to_string(),
+            "disabling relay certificate verification is no longer supported"
+        );
+    }
+}

@@ -63,3 +63,7 @@ scripts/java/bin/
 
 # sqlite
 *.sqlite
+
+# Generated browser WASM package
+/website/services/wasm/
+*.tsbuildinfo

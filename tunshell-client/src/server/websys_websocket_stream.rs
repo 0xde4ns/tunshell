@@ -226,25 +226,28 @@ impl AsyncRead for ServerStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let mut state = self.state.lock().unwrap();
 
         if state.recv_buff.len() == 0 {
             if state.con_state == ConnectionState::Closing
                 || state.con_state == ConnectionState::Closed
             {
-                return Poll::Ready(Ok(0));
+                return Poll::Ready(Ok(()));
             }
 
             state.recv_wakers.push(cx.waker().clone());
             return Poll::Pending;
         }
 
-        let len = cmp::min(buf.len(), state.recv_buff.len());
-        &buf[..len].copy_from_slice(&state.recv_buff[..len]);
+        let len = cmp::min(buf.remaining(), state.recv_buff.len());
+        buf.put_slice(&state.recv_buff[..len]);
         state.recv_buff.drain(..len);
-        Poll::Ready(Ok(len))
+        Poll::Ready(Ok(()))
     }
 }
 

@@ -210,8 +210,11 @@ impl AsyncRead for UdpConnection {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buff: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buff: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buff.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if !self.is_connected() {
             warn!("attempted to poll connection which is not connected");
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
@@ -228,9 +231,9 @@ impl AsyncRead for UdpConnection {
             con.recv_wakers.push(cx.waker().clone());
             return Poll::Pending;
         } else {
-            let data = con.recv_drain_bytes(buff.len());
-            buff[..data.len()].copy_from_slice(&data[..]);
-            return Poll::Ready(Ok(data.len()));
+            let data = con.recv_drain_bytes(buff.remaining());
+            buff.put_slice(&data[..]);
+            return Poll::Ready(Ok(()));
         }
     }
 }
@@ -327,16 +330,13 @@ impl AsyncWrite for UdpConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lazy_static::lazy_static;
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::runtime::Runtime;
-    use tokio::time::delay_for;
+    use tokio::time::sleep;
 
-    lazy_static! {
-        static ref UDP_PORT_NUMBER: Mutex<u16> = Mutex::from(27660);
-    }
+    static UDP_PORT_NUMBER: Mutex<u16> = Mutex::new(27660);
 
     fn init_udp_port_number_pairs() -> (u16, u16) {
         let mut port = UDP_PORT_NUMBER.lock().unwrap();
@@ -473,7 +473,7 @@ mod tests {
             assert_eq!(con2.is_disconnected(), true);
 
             // Wait for close packet to be sent and process
-            delay_for(Duration::from_millis(500)).await;
+            sleep(Duration::from_millis(500)).await;
 
             assert_eq!(con1.is_new(), false);
             assert_eq!(con1.is_connected(), false);

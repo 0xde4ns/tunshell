@@ -1,7 +1,7 @@
 use crate::db::{Participant, Session, SessionStore};
 use log::*;
 use serde::{Deserialize, Serialize};
-use warp::{http::Response, hyper::Body, Rejection, Reply};
+use warp::{Rejection, Reply, http::Response};
 
 #[derive(Serialize, Deserialize, Debug)]
 struct ResponsePayload<'a> {
@@ -21,7 +21,7 @@ pub(crate) async fn create_session(mut store: SessionStore) -> Result<Box<dyn Re
         return Ok(Box::new(
             Response::builder()
                 .status(500)
-                .body(Body::from("error occurred while saving session"))
+                .body("error occurred while saving session")
                 .unwrap(),
         ));
     }
@@ -36,7 +36,7 @@ pub(crate) async fn create_session(mut store: SessionStore) -> Result<Box<dyn Re
 mod tests {
     use super::*;
     use crate::db;
-    use futures::TryStreamExt;
+    use http_body_util::BodyExt;
     use serde_json;
     use tokio::runtime::Runtime;
 
@@ -50,14 +50,12 @@ mod tests {
             let body = session
                 .into_response()
                 .into_body()
-                .try_fold(Vec::new(), |mut data, chunk| async move {
-                    data.extend_from_slice(&chunk);
-                    Ok(data)
-                })
+                .collect()
                 .await
-                .unwrap();
+                .unwrap()
+                .to_bytes();
 
-            let response = serde_json::from_slice::<ResponsePayload<'_>>(body.as_slice()).unwrap();
+            let response = serde_json::from_slice::<ResponsePayload<'_>>(body.as_ref()).unwrap();
 
             assert_ne!(response.peer1_key, "");
             assert_ne!(response.peer2_key, "");

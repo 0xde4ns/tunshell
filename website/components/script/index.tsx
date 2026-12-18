@@ -16,8 +16,11 @@ export const Script: React.FC<Props> = ({ script, lang }) => {
       return;
     }
 
-    hjs.highlightBlock(scriptRef.current);
-  }, [scriptRef.current, lang, script]);
+    const target = scriptRef.current;
+    target.textContent = script;
+    target.removeAttribute("data-highlighted");
+    hjs.highlightElement(target);
+  }, [lang, script]);
 
   const copyToClipboard = () => {
     navigator.clipboard

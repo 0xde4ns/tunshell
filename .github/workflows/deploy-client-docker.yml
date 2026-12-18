@@ -5,11 +5,16 @@ on:
     branches:
       - master
 
+permissions:
+  contents: read
+
 jobs:
   build_test_deploy:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
     
     - name: Run Tests
       uses: elgohr/Publish-Docker-Github-Action@v5

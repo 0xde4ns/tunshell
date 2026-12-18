@@ -4,12 +4,22 @@ on:
   push:
     branches:
       - master
+      - dev
+  pull_request:
+    branches:
+      - master
+      - dev
+
+permissions:
+  contents: read
 
 jobs:
   run_tests:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
 
     - run: ./test.sh
       working-directory: tunshell-tests
@@ -17,4 +27,3 @@ jobs:
       env:
         RUST_TEST_THREADS: 1
         RUST_LOG: debug
-

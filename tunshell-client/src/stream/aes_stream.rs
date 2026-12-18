@@ -90,8 +90,11 @@ impl<S: futures::AsyncRead + futures::AsyncWrite + Unpin + Send> AsyncRead for A
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buff: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+        buff: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buff.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         debug!("reading from aes stream");
 
         while self.read_buff.len() == 0 {
@@ -121,7 +124,7 @@ impl<S: futures::AsyncRead + futures::AsyncWrite + Unpin + Send> AsyncRead for A
                             warn!("encountered error while reading from inner stream: {}", err);
                             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
                         }
-                        Poll::Ready(None) => return Poll::Ready(Ok(0)),
+                        Poll::Ready(None) => return Poll::Ready(Ok(())),
                         Poll::Pending => {
                             self.decrypt = CryptoState::Pending(key);
                             return Poll::Pending;
@@ -134,12 +137,12 @@ impl<S: futures::AsyncRead + futures::AsyncWrite + Unpin + Send> AsyncRead for A
             }
         }
 
-        let read = cmp::min(buff.len(), self.read_buff.len());
+        let read = cmp::min(buff.remaining(), self.read_buff.len());
 
-        buff[..read].copy_from_slice(&self.read_buff[..read]);
+        buff.put_slice(&self.read_buff[..read]);
         self.read_buff.drain(..read);
 
-        Poll::Ready(Ok(read))
+        Poll::Ready(Ok(()))
     }
 }
 
